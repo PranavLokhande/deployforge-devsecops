@@ -1,0 +1,101 @@
+name: ReleaseGuard delivery
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: releaseguard-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+  container-and-cluster:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build immutable candidate
+        run: docker build --build-arg APP_VERSION="$GITHUB_SHA" --build-arg GIT_COMMIT="$GITHUB_SHA" -t releaseguard:local .
+      - name: Scan image
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          image-ref: releaseguard:local
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+      - name: Container smoke checks
+        run: |
+          cid=$(docker run -d -p 127.0.0.1:8080:8080 releaseguard:local)
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          EXPECTED_VERSION="$GITHUB_SHA" node scripts/smoke.mjs
+      - uses: helm/kind-action@v1.12.0
+        with:
+          cluster_name: releaseguard
+      - name: Deploy and smoke-test two replicas
+        run: |
+          kind load docker-image releaseguard:local --name releaseguard
+          kubectl apply -k k8s/base
+          kubectl -n releaseguard rollout status deployment/releaseguard --timeout=150s
+          kubectl -n releaseguard port-forward svc/releaseguard 8080:8080 >/tmp/releaseguard-forward.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          EXPECTED_VERSION="$GITHUB_SHA" node scripts/smoke.mjs
+          kubectl -n releaseguard get pods
+      - name: Validate recovery from bad image
+        run: |
+          if ROLLOUT_TIMEOUT=25s bash scripts/rollout.sh releaseguard:never-built-${GITHUB_RUN_ID}; then
+            echo "Expected invalid image rollout to fail" >&2
+            exit 1
+          fi
+          test "$(kubectl -n releaseguard get deployment releaseguard -o jsonpath='{.spec.template.spec.containers[0].image}')" = releaseguard:local
+          kubectl -n releaseguard rollout status deployment/releaseguard --timeout=150s
+          kubectl -n releaseguard port-forward svc/releaseguard 8080:8080 >/tmp/releaseguard-recovery.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          EXPECTED_VERSION="$GITHUB_SHA" node scripts/smoke.mjs
+      - name: Export the tested image
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: docker save releaseguard:local | gzip > releaseguard-image.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        with:
+          name: tested-image
+          path: releaseguard-image.tar.gz
+          retention-days: 1
+  publish:
+    needs: container-and-cluster
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-image
+      - name: Publish tested image to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gunzip -c releaseguard-image.tar.gz | docker load
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_SHA"
+          docker tag releaseguard:local "$image"
+          docker push "$image"

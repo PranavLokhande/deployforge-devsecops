@@ -1,0 +1,34 @@
+groups:
+  - name: releaseguard-slo
+    rules:
+      - alert: ReleaseGuardUnavailable
+        expr: up{job="releaseguard"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "API scrape target unavailable"
+      - alert: ReleaseGuardHighErrorRate
+        expr: |
+          (sum(rate(releaseguard_http_requests_total{route="/api/quote",status=~"5.."}[2m]))
+          / clamp_min(sum(rate(releaseguard_http_requests_total{route="/api/quote"}[2m])), 0.001) > 0.05)
+          and sum(increase(releaseguard_http_requests_total{route="/api/quote"}[2m])) >= 5
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Shipping API 5xx ratio over 5%"
+      - alert: ReleaseGuardDemoErrors
+        expr: increase(releaseguard_http_requests_total{route="/demo/fault",status=~"5.."}[2m]) > 3
+        for: 10s
+        labels:
+          severity: info
+        annotations:
+          summary: "Demo fault drill generated repeated failures"
+      - alert: ReleaseGuardQuoteLatency
+        expr: histogram_quantile(0.95, sum by (le) (rate(releaseguard_http_request_duration_seconds_bucket{route="/api/quote"}[2m]))) > 0.5
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Quote API p95 latency over 500ms"

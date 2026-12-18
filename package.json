@@ -1,0 +1,1 @@
+{"name":"releaseguard","version":"1.0.0","private":true,"type":"module","description":"DevSecOps and SRE release engineering laboratory","engines":{"node":">=22"},"scripts":{"start":"node src/server.mjs","test":"node --test","check":"node --check src/server.mjs && node --check test/server.test.mjs"}}
